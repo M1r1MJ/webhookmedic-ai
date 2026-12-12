@@ -1,8 +1,17 @@
 {
   "app": ".venv\\Scripts\\python.exe app.py",
-  "watch": { "include": ["**"], "exclude": ["cdk.out", ".venv", "tests", "**/__pycache__"] },
+  "watch": {
+    "include": [
+      "**"
+    ],
+    "exclude": [
+      "cdk.out",
+      ".venv",
+      "tests",
+      "**/__pycache__"
+    ]
+  },
   "context": {
-    "@aws-cdk/core:checkSecretUsage": true,
-    "web_origin": "http://127.0.0.1:8765"
+    "@aws-cdk/core:checkSecretUsage": true
   }
 }

@@ -7,8 +7,12 @@
 
 Fase 2 (página del operador):
   POST /simulate, GET|PUT /erp-mode  -> LabFn (invoca la tienda y cambia el modo del ERP)
-  Key de demo con su propio plan de uso (20,000 llamadas/día, 2 rps), distinta de la key de operador.
-  CORS solo para un origen: el contexto "web_origin" de cdk.json (en el paso 3, el dominio de CloudFront).
+  Key de demo con su propio plan de uso (5,000 llamadas/día, 2 rps), distinta de la key de operador.
+
+Paso 3 (publicación):
+  S3 privado (Block Public Access, SSE-S3, solo TLS) --OAC--> CloudFront (HTTPS, index.html,
+  política de cabeceras de seguridad). CORS de la API solo para el dominio de esa distribución.
+  El contenido lo sube scripts/publish_web.py (no CloudFormation), con web/config.js generado al publicar.
 
 Secreto HMAC: SSM SecureString /webhookmedic/hmac-secret (se crea fuera de CloudFormation,
 con scripts/create_hmac_secret.py, porque CloudFormation no puede crear SecureString).
@@ -21,11 +25,14 @@ from aws_cdk import (
     RemovalPolicy,
     Stack,
     aws_apigateway as apigw,
+    aws_cloudfront as cloudfront,
+    aws_cloudfront_origins as origins,
     aws_dynamodb as dynamodb,
     aws_iam as iam,
     aws_lambda as lambda_,
     aws_lambda_event_sources as sources,
     aws_logs as logs,
+    aws_s3 as s3,
     aws_sqs as sqs,
     aws_ssm as ssm,
 )
@@ -42,10 +49,11 @@ class WebhookMedicStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # Único origen web autorizado para CORS (sin comodines).
-        web_origin = self.node.try_get_context("web_origin") or ""
-        if web_origin == "*" or (web_origin and not web_origin.startswith(("https://", "http://127.0.0.1:", "http://localhost:"))):
-            raise ValueError("web_origin debe ser un solo origen https:// (o localhost para pruebas), nunca '*'")
+        # Origen web para CORS: por omisión el dominio de CloudFront de este stack. El contexto
+        # "web_origin" solo sirve para un dominio propio futuro, y debe ser un único https://.
+        web_origin_override = self.node.try_get_context("web_origin") or ""
+        if web_origin_override and (web_origin_override == "*" or not web_origin_override.startswith("https://")):
+            raise ValueError("web_origin debe ser un solo origen https://, nunca '*' ni http://")
 
         # ------------------------------------------------------------------ #
         # Datos
@@ -139,8 +147,7 @@ class WebhookMedicStack(Stack):
             "HMAC_PARAM": HMAC_PARAM,
             "EVENT_TTL_DAYS": "30",
             "MAX_BODY_BYTES": "65536",
-            "ALLOWED_ORIGIN": web_origin,
-        })
+        })  # ALLOWED_ORIGIN se agrega abajo, cuando existe la distribución de CloudFront
         api_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:UpdateItem"],
             resources=[events.table_arn]))
@@ -190,13 +197,94 @@ class WebhookMedicStack(Stack):
         )
         integration = apigw.LambdaIntegration(api_fn, allow_test_invoke=False)
 
+        # ------------------------------------------------------------------ #
+        # Página web: S3 privado + CloudFront con OAC
+        # ------------------------------------------------------------------ #
+        # Sin autoDeleteObjects (crearía otra Lambda con política administrada): al limpiar,
+        # se vacía el bucket a mano antes de cdk destroy (ver README).
+        web_bucket = s3.Bucket(
+            self, "WebBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            object_ownership=s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        api_host = f"{api.rest_api_id}.execute-api.{self.region}.{self.url_suffix}"
+        csp = "; ".join([
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline'",   # la página usa atributos style en el HTML que genera
+            "img-src 'self' data:",
+            "font-src 'self'",
+            f"connect-src 'self' https://{api_host}",  # solo esta API
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ])
+        headers = cloudfront.ResponseHeadersPolicy(
+            self, "WebSecurityHeaders",
+            comment="WebhookMedic: cabeceras de seguridad de la pagina",
+            security_headers_behavior=cloudfront.ResponseSecurityHeadersBehavior(
+                content_security_policy=cloudfront.ResponseHeadersContentSecurityPolicy(
+                    content_security_policy=csp, override=True),
+                strict_transport_security=cloudfront.ResponseHeadersStrictTransportSecurity(
+                    access_control_max_age=Duration.days(365), include_subdomains=True, override=True),
+                content_type_options=cloudfront.ResponseHeadersContentTypeOptions(override=True),
+                frame_options=cloudfront.ResponseHeadersFrameOptions(
+                    frame_option=cloudfront.HeadersFrameOption.DENY, override=True),
+                referrer_policy=cloudfront.ResponseHeadersReferrerPolicy(
+                    referrer_policy=cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN, override=True),
+            ),
+            custom_headers_behavior=cloudfront.ResponseCustomHeadersBehavior(custom_headers=[
+                cloudfront.ResponseCustomHeader(header="Permissions-Policy",
+                                                value="camera=(), microphone=(), geolocation=(), payment=()",
+                                                override=True)]),
+        )
+        # TTL mínimo 0: CloudFront respeta el Cache-Control de cada archivo (no-cache en index.html
+        # y config.js, un año en fuentes y recursos). El parámetro ?v= entra en la llave de caché
+        # porque publish_web.py versiona CSS y JS con el hash de su contenido.
+        cache = cloudfront.CachePolicy(
+            self, "WebCache",
+            comment="WebhookMedic: respeta Cache-Control del origen",
+            min_ttl=Duration.seconds(0),
+            default_ttl=Duration.days(1),
+            max_ttl=Duration.days(365),
+            query_string_behavior=cloudfront.CacheQueryStringBehavior.allow_list("v"),
+            enable_accept_encoding_gzip=True,
+            enable_accept_encoding_brotli=True,
+        )
+        dist = cloudfront.Distribution(
+            self, "WebDist",
+            comment="WebhookMedic AI - pagina del operador",
+            default_root_object="index.html",
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=origins.S3BucketOrigin.with_origin_access_control(
+                    web_bucket, origin_access_levels=[cloudfront.AccessLevel.READ]),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                cache_policy=cache,
+                response_headers_policy=headers,
+                compress=True,
+            ),
+            price_class=cloudfront.PriceClass.PRICE_CLASS_100,
+            http_version=cloudfront.HttpVersion.HTTP2_AND_3,
+        )
+        # La política que genera CDK para OAC solo pone AWS:SourceArn; se agrega AWS:SourceAccount
+        # (defensa en profundidad). Se verifica en tests/test_stack.py.
+        web_bucket.policy.node.default_child.add_property_override(
+            "PolicyDocument.Statement.1.Condition.StringEquals.AWS:SourceAccount", self.account)
+        web_origin = web_origin_override or f"https://{dist.distribution_domain_name}"
+        api_fn.add_environment("ALLOWED_ORIGIN", web_origin)
+
         # CORS solo en las rutas que usa la página y solo para web_origin. El webhook no lleva CORS.
         cors = apigw.CorsOptions(
             allow_origins=[web_origin],
             allow_methods=["GET", "POST", "PUT", "OPTIONS"],
             allow_headers=["Content-Type", "X-Api-Key"],
             max_age=Duration.hours(1),
-        ) if web_origin else None
+        )
 
         webhook = api.root.add_resource("webhook").add_resource("{source}")
         webhook.add_method("POST", integration)  # sin API key: se autentica con HMAC
@@ -207,13 +295,12 @@ class WebhookMedicStack(Stack):
         ev_id.add_method("GET", integration, api_key_required=True)
         ev_id.add_resource("replay").add_method("POST", integration, api_key_required=True)
 
-        if web_origin:
-            # Errores de API Gateway (403 sin key, 429 por cuota...) también con CORS,
-            # para que la página pueda leerlos y mostrar un mensaje claro.
-            for rtype in (apigw.ResponseType.DEFAULT_4_XX, apigw.ResponseType.DEFAULT_5_XX):
-                api.add_gateway_response(
-                    f"Cors{rtype.response_type}", type=rtype,
-                    response_headers={"Access-Control-Allow-Origin": f"'{web_origin}'", "Vary": "'Origin'"})
+        # Errores de API Gateway (403 sin key, 429 por cuota...) también con CORS,
+        # para que la página pueda leerlos y mostrar un mensaje claro.
+        for rtype in (apigw.ResponseType.DEFAULT_4_XX, apigw.ResponseType.DEFAULT_5_XX):
+            api.add_gateway_response(
+                f"Cors{rtype.response_type}", type=rtype,
+                response_headers={"Access-Control-Allow-Origin": f"'{web_origin}'", "Vary": "'Origin'"})
 
         key = api.add_api_key("OperatorKey", api_key_name="webhookmedic-operator-key")
         plan = api.add_usage_plan(
@@ -226,14 +313,14 @@ class WebhookMedicStack(Stack):
         plan.add_api_stage(stage=api.deployment_stage)
 
         # Key de demo para la página pública: plan propio, separado del del operador.
-        # Su valor no se guarda en el repo; scripts/write_web_config.py lo escribe en web/config.js
-        # (ignorado por git) al publicar.
+        # Su valor no se guarda en el repo; scripts/publish_web.py lo escribe en web/config.js
+        # (ignorado por git) y lo sube solo a S3.
         demo_key = api.add_api_key("DemoKey", api_key_name="webhookmedic-demo-key")
         demo_plan = api.add_usage_plan(
             "DemoPlan",
             name="webhookmedic-demo-plan",
             throttle=apigw.ThrottleSettings(rate_limit=2, burst_limit=5),
-            quota=apigw.QuotaSettings(limit=20000, period=apigw.Period.DAY),
+            quota=apigw.QuotaSettings(limit=5000, period=apigw.Period.DAY),
         )
         demo_plan.add_api_key(demo_key)
         demo_plan.add_api_stage(stage=api.deployment_stage)
@@ -279,8 +366,11 @@ class WebhookMedicStack(Stack):
         CfnOutput(self, "OperatorApiKeyId", value=key.key_id,
                   description="aws apigateway get-api-key --api-key <id> --include-value")
         CfnOutput(self, "DemoApiKeyId", value=demo_key.key_id,
-                  description="Key de demo (20,000/día). Su valor solo va a web/config.js, ignorado por git")
-        CfnOutput(self, "WebOrigin", value=web_origin or "(sin CORS)")
+                  description="Key de demo (5,000/día). Su valor solo va a web/config.js, ignorado por git")
+        CfnOutput(self, "WebOrigin", value=web_origin, description="Único origen con CORS en la API")
+        CfnOutput(self, "WebUrl", value=f"https://{dist.distribution_domain_name}/")
+        CfnOutput(self, "WebBucketName", value=web_bucket.bucket_name)
+        CfnOutput(self, "WebDistributionId", value=dist.distribution_id)
         CfnOutput(self, "StoreFunctionName", value=store_fn.function_name)
         CfnOutput(self, "ErpConfigParam", value=ERP_CONFIG_PARAM)
         CfnOutput(self, "EventsQueueUrl", value=queue.queue_url)

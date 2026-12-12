@@ -849,11 +849,16 @@
   /* ------------------------------------------------------------------------
      Vista: Consultorio de pruebas (simulador)
      ------------------------------------------------------------------------ */
+  let labSeq = 0;
   async function renderLab() {
+    const seq = ++labSeq;
+    const main = $("#main");
+    main.innerHTML = `<section class="view view--lab page"><p class="muted" role="status">Preparando el consultorio…</p></section>`;
     // se relee siempre: el modo pudo haber vencido (vuelve solo a "ok" a los 10 minutos)
     try { const m = await API.getErpMode(); state.erpMode = m.mode; state.erpExpires = m.expires_at || null; }
     catch { state.erpMode = state.erpMode || "ok"; }
-    const main = $("#main");
+    // si mientras tanto el usuario se fue a otra vista (o volvió a entrar), esta carga ya no aplica
+    if (seq !== labSeq || state.route.view !== "consultorio") return;
     main.innerHTML = `
       <section class="view view--lab page">
         <h2 class="section-title">Elige el pedido, elige el ERP y envía <small>Después sigue al paciente en la sala de urgencias.</small></h2>
@@ -958,6 +963,7 @@
     const main = $("#main");
     if ($("#rx-dialog").open) $("#rx-dialog").close();
     main.innerHTML = "";
+    labSeq++;  // invalida cualquier carga del consultorio en curso
     window.scrollTo({ top: 0 });
     if (state.route.view === "tablero") renderBoard();
     else if (state.route.view === "consultorio") renderLab();
