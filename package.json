@@ -1,0 +1,8 @@
+{
+  "name": "webhookmedic-ai",
+  "private": true,
+  "description": "Pins the CDK CLI used via npx (no global install).",
+  "devDependencies": {
+    "aws-cdk": "2.1150.0"
+  }
+}
