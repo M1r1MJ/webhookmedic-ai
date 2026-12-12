@@ -10,8 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lambda_src"))
 import api  # noqa: E402
 import common  # noqa: E402
 import erp  # noqa: E402
+import lab  # noqa: E402
 import nova  # noqa: E402
 import rules  # noqa: E402
+import store  # noqa: E402
 import worker  # noqa: E402
 
 SECRET = b"test-secret"
@@ -289,3 +291,99 @@ def test_cache_key_changes_with_prompt_version(monkeypatch):
     k1 = nova.cache_key("tienda", MISSING_RULE, 422, body)
     monkeypatch.setattr(nova, "PROMPT_VERSION", "999")
     assert nova.cache_key("tienda", MISSING_RULE, 422, body) != k1
+
+
+# ------------------------- Consultorio (Fase 2) ---------------------------- #
+import io  # noqa: E402
+
+
+def _lab(method: str, resource: str, body=None) -> dict:
+    return {"httpMethod": method, "resource": resource,
+            "body": None if body is None else json.dumps(body)}
+
+
+@pytest.fixture
+def fake_clients(monkeypatch):
+    clients = {"lambda": MagicMock(), "ssm": MagicMock()}
+    monkeypatch.setattr(common, "client", lambda name, config=None: clients[name])
+    return clients
+
+
+def test_lab_lists_match_store_and_erp():
+    assert lab.SCENARIOS == store.SCENARIOS
+    assert lab.ERP_MODES == {"ok", "random", "schema_v2", "timeout"} | set(erp.FIXED)
+
+
+def test_simulate_invokes_store_with_validated_input(fake_clients):
+    fake_clients["lambda"].invoke.return_value = {
+        "Payload": io.BytesIO(json.dumps({"sent": 2, "results": [{"order_id": "A"}, {"order_id": "B"}]}).encode())}
+    resp = lab.handler(_lab("POST", "/simulate", {"scenario": "missing_rfc", "count": 2}), None)
+    assert resp["statusCode"] == 200 and json.loads(resp["body"])["sent"] == 2
+    sent = json.loads(fake_clients["lambda"].invoke.call_args.kwargs["Payload"])
+    assert sent == {"scenario": "missing_rfc", "count": 2}
+
+
+@pytest.mark.parametrize("body", [{"scenario": "rm -rf"}, {"count": 6}, {"count": 0}, {"count": "x"}])
+def test_simulate_rejects_bad_input(fake_clients, body):
+    resp = lab.handler(_lab("POST", "/simulate", body), None)
+    assert resp["statusCode"] == 400
+    fake_clients["lambda"].invoke.assert_not_called()
+
+
+def test_simulate_reports_store_failure(fake_clients):
+    fake_clients["lambda"].invoke.return_value = {"FunctionError": "Unhandled",
+                                                   "Payload": io.BytesIO(b'{"errorMessage":"boom"}')}
+    assert lab.handler(_lab("POST", "/simulate", {"scenario": "ok"}), None)["statusCode"] == 502
+
+
+def test_put_erp_mode_writes_only_valid_modes(fake_clients):
+    ok = lab.handler(_lab("PUT", "/erp-mode", {"mode": "schema_v2"}), None)
+    assert ok["statusCode"] == 200
+    kw = fake_clients["ssm"].put_parameter.call_args.kwargs
+    assert kw["Name"] == lab.ERP_CONFIG_PARAM and kw["Overwrite"] is True and kw["Type"] == "String"
+    saved = json.loads(kw["Value"])
+    assert saved["mode"] == "schema_v2" and saved["failure_rate"] == 0.3
+    assert 590 <= saved["expires_at"] - time.time() <= 610  # vence a los 10 minutos
+    assert json.loads(ok["body"])["expires_at"] == saved["expires_at"]
+
+    fake_clients["ssm"].put_parameter.reset_mock()
+    for bad in ({"mode": "drop_table"}, {"mode": "random", "failure_rate": 2}, {}):
+        assert lab.handler(_lab("PUT", "/erp-mode", bad), None)["statusCode"] == 400
+    fake_clients["ssm"].put_parameter.assert_not_called()
+
+
+def test_get_erp_mode(fake_clients):
+    fake_clients["ssm"].get_parameter.return_value = {"Parameter": {"Value": '{"mode":"http_503"}'}}
+    body = json.loads(lab.handler(_lab("GET", "/erp-mode"), None)["body"])
+    assert body == {"mode": "http_503", "failure_rate": 0.3}
+
+
+def test_cors_header_only_when_origin_configured(monkeypatch):
+    monkeypatch.setattr(common, "ALLOWED_ORIGIN", "")
+    assert "Access-Control-Allow-Origin" not in common.http(200, {})["headers"]
+    monkeypatch.setattr(common, "ALLOWED_ORIGIN", "https://d123.cloudfront.net")
+    assert common.http(200, {})["headers"]["Access-Control-Allow-Origin"] == "https://d123.cloudfront.net"
+
+
+def test_put_erp_mode_ok_has_no_expiry(fake_clients):
+    lab.handler(_lab("PUT", "/erp-mode", {"mode": "ok"}), None)
+    assert "expires_at" not in json.loads(fake_clients["ssm"].put_parameter.call_args.kwargs["Value"])
+
+
+def test_erp_mode_expires_back_to_ok():
+    now = 1_000_000
+    assert erp.effective_mode({"mode": "http_503", "expires_at": now + 1}, now) == "http_503"
+    assert erp.effective_mode({"mode": "http_503", "expires_at": now}, now) == "ok"
+    assert erp.effective_mode({"mode": "http_503", "expires_at": "basura"}, now) == "ok"
+    assert erp.effective_mode({"mode": "schema_v2"}, now) == "schema_v2"  # config antigua sin vencimiento
+
+
+def test_erp_handler_respects_expiry(monkeypatch):
+    monkeypatch.setattr(erp, "get_config", lambda: {"mode": "http_503", "expires_at": time.time() - 5})
+    assert erp.handler({"order": _order()}, None)["statusCode"] == 201
+
+
+def test_get_erp_mode_reports_expired_as_ok(fake_clients):
+    fake_clients["ssm"].get_parameter.return_value = {
+        "Parameter": {"Value": json.dumps({"mode": "http_503", "expires_at": time.time() - 1})}}
+    assert json.loads(lab.handler(_lab("GET", "/erp-mode"), None)["body"])["mode"] == "ok"

@@ -12,6 +12,10 @@ Modos:
   http_500 | http_503 | http_429 | http_401 | http_409   siempre responde ese código
   timeout     tarda más que el timeout del worker
   schema_v2   el ERP "cambió su contrato": exige customer.rfc (falla 422 si no viene)
+
+Vencimiento: si la configuración trae "expires_at" (epoch en segundos) y ya pasó, el ERP
+se comporta como "ok". Así un modo de falla puesto desde la demo no se queda activo para siempre,
+sin que el ERP necesite permiso de escritura.
 """
 import json
 import os
@@ -103,9 +107,21 @@ def validate(order, require_rfc: bool = False) -> dict:
     return {"missing": missing, "invalid": invalid}
 
 
+def effective_mode(cfg: dict, now: float | None = None) -> str:
+    """Modo vigente: si el modo de falla ya venció, el ERP vuelve a 'ok'."""
+    expires_at = cfg.get("expires_at")
+    if expires_at is not None:
+        try:
+            if (now if now is not None else time.time()) >= float(expires_at):
+                return "ok"
+        except (TypeError, ValueError):
+            return "ok"  # vencimiento ilegible: lo seguro es no fallar a propósito
+    return cfg.get("mode", "ok")
+
+
 def handler(event, context):
     cfg = get_config()
-    mode = cfg.get("mode", "ok")
+    mode = effective_mode(cfg)
 
     if mode == "timeout":
         time.sleep(TIMEOUT_SLEEP_S)

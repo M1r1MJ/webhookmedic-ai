@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="es-MX">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebhookMedic · Urgencias de integraciones</title>
+  <meta name="description" content="Cuando un pedido falla, WebhookMedic dice por qué y lo cura: sala de urgencias para los webhooks entre tu tienda y tu ERP.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23005A55'/%3E%3Cpath d='M3 18h6l2-6 4 13 4-19 3 12h7' fill='none' stroke='%23FF2E93' stroke-width='2.6' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="preload" href="assets/fonts/fraunces-latin-full-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/instrument-sans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body>
+  <a class="skip" href="#main">Saltar al contenido</a>
+
+  <!-- Barra superior: marca, pestañas con su propósito y ayudas -->
+  <header class="topbar">
+    <a class="logo" href="#/tablero" aria-label="WebhookMedic, ir a la sala de urgencias">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#005A55"/><path d="M3 18h6l2-6 4 13 4-19 3 12h7" fill="none" stroke="#FF2E93" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/></svg>
+      <span>Webhook<em>Medic</em></span>
+    </a>
+
+    <nav class="tabs" aria-label="Secciones">
+      <a href="#/tablero" data-tab="tablero" id="tab-sala">
+        <b>Sala de urgencias</b><span>Todos los pedidos y su estado</span>
+      </a>
+      <a href="#/consultorio" data-tab="consultorio" id="tab-consultorio">
+        <b>Consultorio de pruebas</b><span>Provoca fallas para ver cómo reacciona</span>
+      </a>
+    </nav>
+
+    <div class="topbar__tools">
+      <dl class="shift" aria-label="Estado del turno">
+        <div><dt>Turno</dt><dd id="clock" class="mono">--:--:--</dd></div>
+        <div><dt>Datos</dt><dd id="data-mode" class="mono">—</dd></div>
+        <div><dt>Revisión</dt><dd id="last-sync" class="mono">—</dd></div>
+      </dl>
+      <button type="button" class="tool-btn tool-btn--alert" id="btn-refresh" hidden title="La sala dejó de actualizarse por inactividad">Actualizar</button>
+      <button type="button" class="tool-btn" id="btn-tour" title="Recorrido guiado de 4 pasos">Recorrido</button>
+      <button type="button" class="tool-btn tool-btn--round" id="btn-help" aria-haspopup="dialog" title="Glosario: palabras clave en lenguaje sencillo">?</button>
+    </div>
+  </header>
+
+  <!-- Hero: qué hace el producto + pulso del sistema -->
+  <section class="hero" id="hero" aria-labelledby="hero-title">
+    <div class="hero__inner">
+      <div class="hero__copy" id="hero-copy">
+        <p class="hero__kicker" id="hero-kicker">Sala de urgencias de integraciones</p>
+        <h1 class="hero__title" id="hero-title">Cuando un pedido falla, WebhookMedic dice por qué y lo cura.</h1>
+        <p class="hero__audience" id="hero-audience">Para equipos de sistemas que conectan una tienda en línea con su ERP</p>
+        <p class="hero__lede" id="hero-lede">Recibe los avisos de tu tienda, detecta cuando el ERP los rechaza, explica la causa en palabras claras y te deja reenviar el pedido corregido.</p>
+        <div class="hero__cta" id="hero-cta">
+          <button type="button" class="btn btn--light" id="cta-sala">Ver la sala <span class="arrow">↓</span></button>
+          <a class="btn btn--outline" href="#/consultorio">Probar la demo <span class="arrow">→</span></a>
+        </div>
+      </div>
+      <div class="hero__art" id="hero-art" aria-hidden="false"></div>
+    </div>
+
+    <div class="monitor" id="monitor" aria-live="polite">
+      <div class="monitor__label">
+        <span class="monitor__tag">Pulso del sistema</span>
+        <span class="monitor__hint" id="monitor-hint">Late tranquilo cuando todo va bien; se acelera si hay pacientes graves.</span>
+      </div>
+      <div class="monitor__grid" id="ecg-wrap">
+        <svg id="ecg" class="ecg" role="img" aria-labelledby="ecg-title" preserveAspectRatio="none">
+          <title id="ecg-title">Electrocardiograma del sistema</title>
+          <g class="ecg__track"><path class="ecg__line" d=""/></g>
+        </svg>
+      </div>
+      <div class="monitor__readout">
+        <span class="monitor__bpm mono"><b id="bpm">72</b> lpm</span>
+        <span class="monitor__rhythm" id="rhythm">Ritmo normal</span>
+      </div>
+    </div>
+  </section>
+
+  <main id="main" tabindex="-1"></main>
+
+  <footer class="colophon">
+    <p>WebhookMedic AI · Hackathon AWS desde Cero · <b>Todos los pacientes son sintéticos:</b> pedidos de una tienda simulada.</p>
+    <p class="mono">Diagnóstico: motor de reglas + Amazon Nova Lite</p>
+  </footer>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <dialog class="rx" id="rx-dialog" aria-labelledby="rx-title"></dialog>
+  <dialog class="glossary" id="glossary" aria-labelledby="glossary-title"></dialog>
+  <div class="tour" id="tour" hidden></div>
+
+  <!-- config.js: URL de la API y key de demo. Se genera al publicar y está en .gitignore. Si falta, se usan datos de ejemplo. -->
+  <script src="config.js" defer></script>
+  <script src="assets/js/illustrations.js" defer></script>
+  <script src="assets/js/mock.js" defer></script>
+  <script src="assets/js/data.js" defer></script>
+  <script src="assets/js/app.js" defer></script>
+</body>
+</html>

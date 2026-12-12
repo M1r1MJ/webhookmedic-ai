@@ -5,6 +5,11 @@
                                                                                 DLQ   reglas -> Nova Lite (caché DynamoDB)
   GET /events, GET /events/{id}, POST /events/{id}/replay  (API key + plan de uso)
 
+Fase 2 (página del operador):
+  POST /simulate, GET|PUT /erp-mode  -> LabFn (invoca la tienda y cambia el modo del ERP)
+  Key de demo con su propio plan de uso (20,000 llamadas/día, 2 rps), distinta de la key de operador.
+  CORS solo para un origen: el contexto "web_origin" de cdk.json (en el paso 3, el dominio de CloudFront).
+
 Secreto HMAC: SSM SecureString /webhookmedic/hmac-secret (se crea fuera de CloudFormation,
 con scripts/create_hmac_secret.py, porque CloudFormation no puede crear SecureString).
 """
@@ -36,6 +41,11 @@ LAMBDA_SRC = str(Path(__file__).resolve().parent.parent / "lambda_src")
 class WebhookMedicStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
+
+        # Único origen web autorizado para CORS (sin comodines).
+        web_origin = self.node.try_get_context("web_origin") or ""
+        if web_origin == "*" or (web_origin and not web_origin.startswith(("https://", "http://127.0.0.1:", "http://localhost:"))):
+            raise ValueError("web_origin debe ser un solo origen https:// (o localhost para pruebas), nunca '*'")
 
         # ------------------------------------------------------------------ #
         # Datos
@@ -129,6 +139,7 @@ class WebhookMedicStack(Stack):
             "HMAC_PARAM": HMAC_PARAM,
             "EVENT_TTL_DAYS": "30",
             "MAX_BODY_BYTES": "65536",
+            "ALLOWED_ORIGIN": web_origin,
         })
         api_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:UpdateItem"],
@@ -179,14 +190,30 @@ class WebhookMedicStack(Stack):
         )
         integration = apigw.LambdaIntegration(api_fn, allow_test_invoke=False)
 
+        # CORS solo en las rutas que usa la página y solo para web_origin. El webhook no lleva CORS.
+        cors = apigw.CorsOptions(
+            allow_origins=[web_origin],
+            allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+            allow_headers=["Content-Type", "X-Api-Key"],
+            max_age=Duration.hours(1),
+        ) if web_origin else None
+
         webhook = api.root.add_resource("webhook").add_resource("{source}")
         webhook.add_method("POST", integration)  # sin API key: se autentica con HMAC
 
-        ev = api.root.add_resource("events")
+        ev = api.root.add_resource("events", default_cors_preflight_options=cors)
         ev.add_method("GET", integration, api_key_required=True)
         ev_id = ev.add_resource("{id}")
         ev_id.add_method("GET", integration, api_key_required=True)
         ev_id.add_resource("replay").add_method("POST", integration, api_key_required=True)
+
+        if web_origin:
+            # Errores de API Gateway (403 sin key, 429 por cuota...) también con CORS,
+            # para que la página pueda leerlos y mostrar un mensaje claro.
+            for rtype in (apigw.ResponseType.DEFAULT_4_XX, apigw.ResponseType.DEFAULT_5_XX):
+                api.add_gateway_response(
+                    f"Cors{rtype.response_type}", type=rtype,
+                    response_headers={"Access-Control-Allow-Origin": f"'{web_origin}'", "Vary": "'Origin'"})
 
         key = api.add_api_key("OperatorKey", api_key_name="webhookmedic-operator-key")
         plan = api.add_usage_plan(
@@ -198,13 +225,47 @@ class WebhookMedicStack(Stack):
         plan.add_api_key(key)
         plan.add_api_stage(stage=api.deployment_stage)
 
+        # Key de demo para la página pública: plan propio, separado del del operador.
+        # Su valor no se guarda en el repo; scripts/write_web_config.py lo escribe en web/config.js
+        # (ignorado por git) al publicar.
+        demo_key = api.add_api_key("DemoKey", api_key_name="webhookmedic-demo-key")
+        demo_plan = api.add_usage_plan(
+            "DemoPlan",
+            name="webhookmedic-demo-plan",
+            throttle=apigw.ThrottleSettings(rate_limit=2, burst_limit=5),
+            quota=apigw.QuotaSettings(limit=20000, period=apigw.Period.DAY),
+        )
+        demo_plan.add_api_key(demo_key)
+        demo_plan.add_api_stage(stage=api.deployment_stage)
+
         # ------------------------------------------------------------------ #
         # Tienda simulada (se invoca a mano, no está en la API)
         # ------------------------------------------------------------------ #
+        # La URL se arma con el id del RestApi (no con el Stage) para no crear un ciclo:
+        # Stage -> métodos -> LabFn -> StoreFn -> Stage.
         store_fn = fn("StoreFn", "store.handler", 60, {
-            "API_URL": api.url,
+            "API_URL": f"https://{api.rest_api_id}.execute-api.{self.region}.{self.url_suffix}/v1/",
             "HMAC_PARAM": HMAC_PARAM,
         }, memory=128)
+
+        # ------------------------------------------------------------------ #
+        # Consultorio de pruebas: POST /simulate, GET|PUT /erp-mode
+        # ------------------------------------------------------------------ #
+        lab_fn = fn("LabFn", "lab.handler", 29, {
+            "STORE_FUNCTION": store_fn.function_name,
+            "ERP_CONFIG_PARAM": ERP_CONFIG_PARAM,
+            "ALLOWED_ORIGIN": web_origin,
+        }, memory=128)
+        lab_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["lambda:InvokeFunction"], resources=[store_fn.function_arn]))  # sin ":*"
+        lab_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ssm:GetParameter", "ssm:PutParameter"], resources=[erp_config.parameter_arn]))
+        lab_integration = apigw.LambdaIntegration(lab_fn, allow_test_invoke=False)
+        api.root.add_resource("simulate", default_cors_preflight_options=cors).add_method(
+            "POST", lab_integration, api_key_required=True)
+        erp_mode = api.root.add_resource("erp-mode", default_cors_preflight_options=cors)
+        erp_mode.add_method("GET", lab_integration, api_key_required=True)
+        erp_mode.add_method("PUT", lab_integration, api_key_required=True)
 
         # Lectura del secreto HMAC (SecureString con la llave administrada aws/ssm).
         for f in (api_fn, store_fn):
@@ -217,6 +278,9 @@ class WebhookMedicStack(Stack):
         CfnOutput(self, "ApiUrl", value=api.url)
         CfnOutput(self, "OperatorApiKeyId", value=key.key_id,
                   description="aws apigateway get-api-key --api-key <id> --include-value")
+        CfnOutput(self, "DemoApiKeyId", value=demo_key.key_id,
+                  description="Key de demo (20,000/día). Su valor solo va a web/config.js, ignorado por git")
+        CfnOutput(self, "WebOrigin", value=web_origin or "(sin CORS)")
         CfnOutput(self, "StoreFunctionName", value=store_fn.function_name)
         CfnOutput(self, "ErpConfigParam", value=ERP_CONFIG_PARAM)
         CfnOutput(self, "EventsQueueUrl", value=queue.queue_url)

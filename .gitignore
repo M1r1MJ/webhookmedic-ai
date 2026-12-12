@@ -21,3 +21,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Configuración de la página con la key de demo (se genera al publicar)
+web/config.js

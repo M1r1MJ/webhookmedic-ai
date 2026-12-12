@@ -99,11 +99,59 @@ No hay políticas administradas ni `Resource: "*"`. Cada Lambda tiene su propio 
 | WorkerFn | `bedrock:InvokeModel` | `arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0` |
 | WorkerFn | `sqs:ReceiveMessage/DeleteMessage/ChangeMessageVisibility` (+ lectura de atributos) | cola principal |
 | ErpFn | `ssm:GetParameter` | `/webhookmedic/erp-config` |
+| LabFn | `lambda:InvokeFunction` | StoreFn (sin versiones ni alias) |
+| LabFn | `ssm:GetParameter`, `ssm:PutParameter` | `/webhookmedic/erp-config` (nunca el secreto HMAC) |
 
 Comodines que quedan, todos justificados:
 - Política de las colas SQS: `Deny sqs:*` a cualquier principal si la conexión no usa TLS. Es una negación que solo restringe.
 - Log groups: `:*` al final del ARN, porque los nombres de los log streams se generan en tiempo de ejecución.
 - Permisos de API Gateway para invocar ApiFn: `POST/webhook/*`, `GET/events/*` y `POST/events/*/replay`, porque `*` es el parámetro de ruta (`{source}`, `{id}`). Están limitados a esta API y al stage `v1`; los de `test-invoke-stage` están desactivados.
+
+## Fase 2 — página del operador
+
+La página (`web/`) es HTML, CSS y JavaScript puro, sin compilación. Muestra la sala de urgencias:
+pedidos, diagnóstico, receta y reenvío, más un consultorio para provocar fallas.
+
+> **Todos los datos son sintéticos.** Los pedidos los genera la tienda simulada (`StoreFn`) con
+> clientes, correos y RFC inventados, y el ERP también es simulado. No se procesa información real.
+
+### Rutas nuevas (requieren API key)
+
+| Ruta | Lambda | Qué hace |
+|---|---|---|
+| `POST /simulate` `{"scenario","count":1..5}` | LabFn | Invoca la tienda simulada, que firma y manda pedidos al webhook |
+| `GET /erp-mode` | LabFn | Lee el modo del ERP simulado |
+| `PUT /erp-mode` `{"mode","failure_rate"}` | LabFn | Cambia el modo del ERP simulado (lista cerrada de modos) |
+
+`LabFn` es una función aparte para que solo ella pueda invocar la tienda y escribir la configuración del ERP.
+
+### Key de demo y CORS
+
+- **Key de demo** (`webhookmedic-demo-key`): plan propio de **20,000 llamadas al día**, 2 rps (ráfaga 5).
+  Es distinta de la key de operador y es la única que usa la página. Como toda key que viaja en un
+  navegador, quien abra la página puede verla: por eso tiene límite de 2 rps y solo toca datos sintéticos.
+- **CORS**: un solo origen, el contexto `web_origin` de `cdk.json`. No se aceptan comodines (la síntesis
+  falla con `*`). Durante las pruebas locales es `http://127.0.0.1:8765`; al publicar con CloudFront se
+  cambia por `https://<distribución>.cloudfront.net` y se vuelve a desplegar.
+- Los errores de API Gateway (403 sin key, 429 por cuota) también llevan la cabecera CORS para que la
+  página muestre un mensaje claro.
+
+### Configurar la página sin subir la key al repo
+
+```powershell
+$env:AWS_PROFILE = "mi-perfil"
+.venv\Scripts\python scripts\write_web_config.py   # escribe web/config.js; no imprime la key
+```
+
+`web/config.js` está en `.gitignore`. Si no existe, la página usa datos de ejemplo locales
+(`mock.js`); con `?ejemplo` en la URL se fuerzan aunque exista. Plantilla: `web/config.example.js`.
+
+Probar en local:
+
+```powershell
+cd web
+..\.venv\Scripts\python -m http.server 8765 --bind 127.0.0.1   # http://127.0.0.1:8765/
+```
 
 ### Limpieza
 

@@ -15,6 +15,8 @@ CACHE_TABLE = os.environ.get("CACHE_TABLE", "")
 QUEUE_URL = os.environ.get("QUEUE_URL", "")
 HMAC_PARAM = os.environ.get("HMAC_PARAM", "/webhookmedic/hmac-secret")
 EVENT_TTL_DAYS = int(os.environ.get("EVENT_TTL_DAYS", "30"))
+# Único origen web autorizado (CORS). Vacío = sin cabeceras CORS (solo clientes no navegador).
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
 
 _cfg = Config(retries={"max_attempts": 3, "mode": "standard"})
 _clients: dict = {}
@@ -132,11 +134,11 @@ def dumps(obj) -> str:
 
 
 def http(status: int, body: dict) -> dict:
-    return {
-        "statusCode": status,
-        "headers": {"Content-Type": "application/json"},
-        "body": dumps(body),
-    }
+    headers = {"Content-Type": "application/json"}
+    if ALLOWED_ORIGIN:
+        headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
+        headers["Vary"] = "Origin"
+    return {"statusCode": status, "headers": headers, "body": dumps(body)}
 
 
 def lower_headers(event: dict) -> dict:
