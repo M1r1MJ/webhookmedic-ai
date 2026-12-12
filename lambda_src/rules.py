@@ -30,6 +30,11 @@ SIGNATURE_RULES = {
 }
 
 
+def to_pointer(field: str) -> str:
+    """'customer.rfc' -> '/customer/rfc'; 'items[0].qty' -> '/items/0/qty'."""
+    return "/" + field.replace("[", ".").replace("]", "").replace(".", "/").strip("/")
+
+
 def diagnose_signature(reason: str) -> dict:
     explanation, actions = SIGNATURE_RULES.get(
         reason, ("Firma inválida por un motivo no clasificado.", ["Revisa la configuración de firma."])
@@ -78,11 +83,36 @@ def diagnose_delivery(status_code: int | None, error: str | None, erp_body: dict
                    "El ERP indica que el pedido ya existe (posible evento duplicado).",
                    ["Verifica si el pedido ya está en el ERP antes de reenviar."])
     if status_code == 422 or (status_code == 400 and erp_body.get("fields")):
-        fields = erp_body.get("fields") or []
-        return out("validacion_payload", "payload", "high", False, 0.8,
-                   "El ERP rechazó el pedido por datos inválidos"
-                   + (f": {', '.join(map(str, fields))}." if fields else "."),
-                   ["Corrige los campos indicados y reenvía con POST /events/{id}/replay."])
+        missing = [str(f) for f in erp_body.get("missing") or []]
+        invalid = [str(f) for f in erp_body.get("invalid") or []]
+        if not missing and not invalid:  # ERP que no distingue: no afirmamos ni "falta" ni "inválido"
+            unknown = [str(f) for f in erp_body.get("fields") or []]
+        else:
+            unknown = []
+
+        parts = []
+        if missing:
+            parts.append(f"falta el campo {', '.join(missing)}" if len(missing) == 1
+                         else f"faltan los campos {', '.join(missing)}")
+        if invalid:
+            parts.append(f"el campo {', '.join(invalid)} tiene un valor inválido" if len(invalid) == 1
+                         else f"los campos {', '.join(invalid)} tienen valores inválidos")
+        if unknown:
+            parts.append(f"hay un problema con {', '.join(unknown)}")
+        explanation = "El ERP rechazó el pedido: " + "; ".join(parts) + "." if parts \
+            else "El ERP rechazó el pedido por datos inválidos."
+
+        actions = ([f"Agrega {f} al pedido." for f in missing]
+                   + [f"Corrige el valor de {f}." for f in invalid]
+                   + [f"Revisa {f}." for f in unknown]
+                   + ["Reenvía con POST /events/{id}/replay y el body corregido."])
+        rule = out("campo_faltante" if missing and not invalid else "validacion_payload",
+                   "payload", "high", False, 0.9 if (missing or invalid) else 0.7,
+                   explanation, actions)
+        rule["facts"] = {"missing_fields": missing, "invalid_fields": invalid, "unclassified_fields": unknown}
+        rule["patch"] = ([{"op": "add", "path": to_pointer(f)} for f in missing]
+                         + [{"op": "replace", "path": to_pointer(f)} for f in invalid])
+        return rule
     if status_code == 429:
         return out("rate_limit", "capacidad", "medium", True, 0.9,
                    "El ERP está limitando la tasa de peticiones (429).",

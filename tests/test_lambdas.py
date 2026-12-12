@@ -105,12 +105,25 @@ def _order(**over):
     return o
 
 
-def test_erp_validation():
-    assert erp.validate(_order()) == []
-    assert "total (no coincide con la suma de items)" in erp.validate(_order(total=5))
+def test_erp_validation_separates_missing_and_invalid():
+    assert erp.validate(_order()) == {"missing": [], "invalid": []}
+    assert erp.validate(_order(total=5))["invalid"] == ["total"]
     o = _order()
     del o["customer"]["rfc"]
-    assert erp.validate(o) == [] and erp.validate(o, require_rfc=True) == ["customer.rfc"]
+    assert erp.validate(o) == {"missing": [], "invalid": []}
+    assert erp.validate(o, require_rfc=True) == {"missing": ["customer.rfc"], "invalid": []}
+    o["customer"]["rfc"] = "123"
+    assert erp.validate(o, require_rfc=True) == {"missing": [], "invalid": ["customer.rfc"]}
+
+
+def test_erp_422_body_reports_missing(monkeypatch):
+    monkeypatch.setattr(erp, "get_config", lambda: {"mode": "schema_v2"})
+    o = _order()
+    del o["customer"]["rfc"]
+    res = erp.handler({"order": o}, None)
+    assert res["statusCode"] == 422
+    assert res["body"]["missing"] == ["customer.rfc"] and res["body"]["invalid"] == []
+    assert res["body"]["fields"] == ["customer.rfc"]
 
 
 def test_erp_fixed_failure_mode(monkeypatch):
@@ -119,6 +132,27 @@ def test_erp_fixed_failure_mode(monkeypatch):
 
 
 # ------------------------------- Reglas ----------------------------------- #
+def test_rules_missing_field_facts_and_patch():
+    rule = rules.diagnose_delivery(422, None, {"error": "validation_error", "missing": ["customer.rfc"],
+                                               "invalid": [], "fields": ["customer.rfc"]})
+    assert rule["rule"] == "campo_faltante"
+    assert "falta el campo customer.rfc" in rule["explanation"]
+    assert rule["facts"]["missing_fields"] == ["customer.rfc"]
+    assert rule["patch"] == [{"op": "add", "path": "/customer/rfc"}]
+
+
+def test_rules_invalid_field_uses_replace():
+    rule = rules.diagnose_delivery(422, None, {"missing": [], "invalid": ["items[0].qty"]})
+    assert rule["rule"] == "validacion_payload"
+    assert "valor inválido" in rule["explanation"]
+    assert rule["patch"] == [{"op": "replace", "path": "/items/0/qty"}]
+
+
+def test_rules_legacy_fields_do_not_claim_missing_or_invalid():
+    rule = rules.diagnose_delivery(422, None, {"fields": ["total"]})
+    assert "falta" not in rule["explanation"] and "inválido" not in rule["explanation"]
+
+
 def test_rules_classification():
     assert rules.diagnose_delivery(503, None, {})["retryable"] is True
     assert rules.diagnose_delivery(422, None, {"fields": ["total"]})["retryable"] is False
@@ -192,3 +226,66 @@ def test_nova_cache_key_ignores_order_data():
     rule = rules.diagnose_delivery(422, None, {"fields": ["total"]})
     body = {"error": "validation_error", "fields": ["total"]}
     assert nova.cache_key("tienda", rule, 422, body) == nova.cache_key("tienda", rule, 422, dict(body))
+
+
+# ------------------------- Nova no contradice a las reglas ----------------- #
+MISSING_RULE = rules.diagnose_delivery(422, None, {"missing": ["customer.rfc"], "invalid": [],
+                                                   "fields": ["customer.rfc"]})
+
+
+def test_enforce_fixes_invalid_wording_and_replace_op():
+    ai = {"plain_explanation": "El ERP rechazó el pedido porque el RFC del cliente es inválido.",
+          "suggested_patch": [{"op": "replace", "path": "/customer/rfc", "value_hint": "RFC de 13 caracteres"}],
+          "retry_will_help": True}
+    fixed, fixes = nova.enforce_rules(ai, MISSING_RULE)
+    assert "falta el campo customer.rfc" in fixed["plain_explanation"]
+    assert "inválido" not in fixed["plain_explanation"]
+    assert fixed["suggested_patch"] == [{"op": "add", "path": "/customer/rfc", "value_hint": "RFC de 13 caracteres"}]
+    assert fixed["retry_will_help"] is False
+    assert set(fixes) == {"plain_explanation", "suggested_patch", "retry_will_help"}
+
+
+def test_enforce_keeps_consistent_answer():
+    ai = {"plain_explanation": "Falta el RFC del cliente en el pedido.",
+          "suggested_patch": [{"op": "add", "path": "/customer/rfc", "value_hint": "RFC del cliente"}],
+          "retry_will_help": False}
+    fixed, fixes = nova.enforce_rules(dict(ai), MISSING_RULE)
+    assert fixes == [] and fixed["plain_explanation"] == ai["plain_explanation"]
+
+
+def test_enforce_flags_missing_plus_invalid_wording():
+    ai = {"plain_explanation": "Falta el RFC, que es incorrecto.", "suggested_patch": [], "retry_will_help": False}
+    fixed, fixes = nova.enforce_rules(ai, MISSING_RULE)
+    assert "plain_explanation" in fixes and "incorrecto" not in fixed["plain_explanation"]
+
+
+def test_nova_prompt_sends_rules_as_facts_and_applies_guard(monkeypatch):
+    cache_tbl = MagicMock()
+    cache_tbl.get_item.return_value = {}
+    monkeypatch.setattr(common, "table", lambda name: cache_tbl)
+    bedrock = MagicMock()
+    bedrock.converse.return_value = {
+        "output": {"message": {"content": [{"text": json.dumps({
+            "plain_explanation": "El RFC es inválido.", "probable_cause": "x", "fix_steps": [],
+            "suggested_patch": [{"op": "replace", "path": "/customer/rfc"}], "retry_will_help": False})}]}},
+        "usage": {"inputTokens": 10, "outputTokens": 5}}
+    monkeypatch.setattr(nova, "_bedrock", lambda: bedrock)
+    o = _order()
+    del o["customer"]["rfc"]
+    out = nova.enrich("tienda", MISSING_RULE, 422, {"missing": ["customer.rfc"], "invalid": []}, o)
+
+    sent = json.loads(bedrock.converse.call_args.kwargs["messages"][0]["content"][0]["text"])
+    assert sent["hechos_confirmados"]["missing_fields"] == ["customer.rfc"]
+    assert sent["parche_base"] == [{"op": "add", "path": "/customer/rfc"}]
+    assert "NUNCA contradigas" in bedrock.converse.call_args.kwargs["system"][0]["text"]
+    assert out["ai"]["suggested_patch"][0]["op"] == "add"
+    assert "falta" in out["ai"]["plain_explanation"]
+    stored = json.loads(cache_tbl.put_item.call_args.kwargs["Item"]["response"])
+    assert stored["suggested_patch"][0]["op"] == "add"  # en caché se guarda ya corregido
+
+
+def test_cache_key_changes_with_prompt_version(monkeypatch):
+    body = {"missing": ["customer.rfc"], "invalid": []}
+    k1 = nova.cache_key("tienda", MISSING_RULE, 422, body)
+    monkeypatch.setattr(nova, "PROMPT_VERSION", "999")
+    assert nova.cache_key("tienda", MISSING_RULE, 422, body) != k1

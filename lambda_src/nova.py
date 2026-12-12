@@ -18,14 +18,24 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "700"))
 CACHE_TTL_DAYS = int(os.environ.get("CACHE_TTL_DAYS", "7"))
 NOVA_ENABLED = os.environ.get("NOVA_ENABLED", "true").lower() == "true"
 
-SYSTEM_PROMPT = """Eres WebhookMedic, experto en integraciones por webhooks entre una tienda en línea y un ERP.
-Recibes un diagnóstico preliminar hecho por reglas, la respuesta del ERP y la estructura del pedido.
-Explica la falla en español claro para alguien no técnico y propone cómo corregirla.
+# Subir esta versión invalida la caché (cambió el prompt o el contrato de la respuesta).
+PROMPT_VERSION = "2"
 
-Reglas:
-- Responde SOLO con un objeto JSON válido, sin texto adicional ni bloques de código.
+SYSTEM_PROMPT = """Eres WebhookMedic, experto en integraciones por webhooks entre una tienda en línea y un ERP.
+Recibes:
+- "hechos_confirmados": el diagnóstico de un motor de reglas determinista. Es la VERDAD de partida.
+- "respuesta_erp" y la estructura del "pedido".
+Tu trabajo es explicar esos hechos en español claro para alguien no técnico y proponer cómo corregirlos.
+
+Reglas obligatorias:
+- NUNCA contradigas "hechos_confirmados". No cambies la categoría, ni la causa, ni si es reintentable.
+- Si un campo está en "missing_fields", el campo FALTA: di "falta el campo ..." (no digas que es inválido
+  ni incorrecto) y en "suggested_patch" usa op "add" para ese campo.
+- Si un campo está en "invalid_fields", el campo EXISTE pero su valor es incorrecto: usa op "replace".
+- Usa exactamente las rutas de "parche_base"; puedes añadir "value_hint", pero no cambies op ni path.
+- "retry_will_help" debe ser igual a "retryable" de los hechos.
 - Valores como [EMAIL], [TELEFONO], [RFC] están ocultos a propósito; no los pidas ni los inventes.
-- "suggested_patch" describe cambios genéricos al pedido (aplican a cualquier pedido con esta falla), o [] si no aplica.
+- Responde SOLO con un objeto JSON válido, sin texto adicional ni bloques de código.
 
 Esquema:
 {
@@ -36,6 +46,9 @@ Esquema:
   "retry_will_help": true
 }"""
 
+MISSING_WORDS = ("falta", "faltan", "faltante", "no incluye", "no trae", "no viene", "ausente", "sin el campo")
+INVALID_WORDS = ("inválid", "invalid", "incorrect", "erróne", "mal formad")
+
 
 def cache_key(source: str, rule: dict, status_code, erp_body: dict | None) -> str:
     erp_body = erp_body or {}
@@ -45,7 +58,10 @@ def cache_key(source: str, rule: dict, status_code, erp_body: dict | None) -> st
         "status": status_code,
         "erp_error": erp_body.get("error"),
         "erp_fields": sorted(map(str, erp_body.get("fields") or [])),
+        "erp_missing": sorted(map(str, erp_body.get("missing") or [])),
+        "erp_invalid": sorted(map(str, erp_body.get("invalid") or [])),
         "model": MODEL_ID,
+        "prompt_version": PROMPT_VERSION,
     }
     return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
@@ -59,6 +75,49 @@ def _parse_json(text: str) -> dict:
     if start == -1 or end <= start:
         raise ValueError("model did not return JSON")
     return json.loads(text[start : end + 1])
+
+
+def enforce_rules(ai: dict, rule: dict) -> tuple[dict, list[str]]:
+    """Garantiza que la respuesta del modelo no contradiga los hechos de las reglas.
+
+    Devuelve (respuesta_corregida, lista_de_correcciones).
+    """
+    fixes = []
+    facts = rule.get("facts") or {}
+    missing = facts.get("missing_fields") or []
+    base_patch = rule.get("patch") or []
+
+    # 1. Parche: op y path salen de las reglas; del modelo solo tomamos value_hint.
+    if base_patch:
+        hints = {p.get("path"): p.get("value_hint") for p in ai.get("suggested_patch") or []
+                 if isinstance(p, dict)}
+        merged = []
+        for p in base_patch:
+            item = dict(p)
+            if hints.get(p["path"]):
+                item["value_hint"] = hints[p["path"]]
+            merged.append(item)
+        if [(p.get("op"), p.get("path")) for p in ai.get("suggested_patch") or [] if isinstance(p, dict)] \
+                != [(p["op"], p["path"]) for p in base_patch]:
+            fixes.append("suggested_patch")
+        ai["suggested_patch"] = merged
+
+    # 2. Reintentable: lo decide la regla.
+    if ai.get("retry_will_help") != rule.get("retryable"):
+        ai["retry_will_help"] = rule.get("retryable")
+        fixes.append("retry_will_help")
+
+    # 3. Campo faltante: la explicación debe decir que falta.
+    text = str(ai.get("plain_explanation", "")).lower()
+    says_invalid = any(w in text for w in INVALID_WORDS)
+    only_missing = missing and not facts.get("invalid_fields")
+    if missing and (not any(w in text for w in MISSING_WORDS) or (only_missing and says_invalid)):
+        ai["plain_explanation"] = (
+            rule["explanation"] + " Agrega " + ", ".join(missing)
+            + " al pedido y vuelve a enviarlo con el botón de reenviar (replay)."
+        )
+        fixes.append("plain_explanation")
+    return ai, fixes
 
 
 def _bedrock():
@@ -81,7 +140,14 @@ def enrich(source: str, rule: dict, status_code, erp_body: dict | None, order) -
 
     prompt = {
         "origen": source,
-        "diagnostico_reglas": rule,
+        "hechos_confirmados": {
+            "categoria": rule.get("category"),
+            "regla": rule.get("rule"),
+            "explicacion": rule.get("explanation"),
+            "retryable": rule.get("retryable"),
+            **(rule.get("facts") or {}),
+        },
+        "parche_base": rule.get("patch") or [],
         "respuesta_erp": {"status": status_code, "body": erp_body},
         "pedido": common.mask_pii(order),
     }
@@ -94,10 +160,16 @@ def enrich(source: str, rule: dict, status_code, erp_body: dict | None, order) -
         )
         text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
         ai = _parse_json(text)
+        if not isinstance(ai, dict):
+            raise ValueError("model JSON is not an object")
     except Exception as exc:  # noqa: BLE001 - si Nova falla nos quedamos con las reglas
         common.log("warn", "nova enrich failed", error=repr(exc))
         return {"ai": None, "cache_hit": False, "error": type(exc).__name__}
 
+    ai, fixes = enforce_rules(ai, rule)
+    if fixes:
+        common.log("warn", "nova contradicted rules, corrected", fixes=fixes)
+    ai["rules_enforced"] = fixes
     usage = resp.get("usage", {})
     cache.put_item(Item={
         "cache_key": key,

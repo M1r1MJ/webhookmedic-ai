@@ -43,41 +43,64 @@ def get_config() -> dict:
     return _cfg["value"]
 
 
-def validate(order, require_rfc: bool = False) -> list[str]:
+def _absent(value) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def validate(order, require_rfc: bool = False) -> dict:
+    """Devuelve {"missing": [...], "invalid": [...]} separando campos ausentes de campos con valor incorrecto."""
+    missing, invalid = [], []
+
+    def check(path, value, ok):
+        if _absent(value):
+            missing.append(path)
+        elif not ok(value):
+            invalid.append(path)
+
     if not isinstance(order, dict):
-        return ["order (debe ser objeto)"]
-    bad = []
-    if not isinstance(order.get("order_id"), str) or not order.get("order_id"):
-        bad.append("order_id")
+        return {"missing": [], "invalid": ["order (debe ser objeto)"]}
+
+    check("order_id", order.get("order_id"), lambda v: isinstance(v, str))
     customer = order.get("customer")
-    if not isinstance(customer, dict) or "@" not in str(customer.get("email", "")):
-        bad.append("customer.email")
-    if require_rfc and (not isinstance(customer, dict) or not customer.get("rfc")):
-        bad.append("customer.rfc")
-    if order.get("currency") not in CURRENCIES:
-        bad.append("currency")
+    if _absent(customer):
+        missing.append("customer")
+    elif not isinstance(customer, dict):
+        invalid.append("customer")
+    else:
+        check("customer.email", customer.get("email"), lambda v: isinstance(v, str) and "@" in v)
+        if require_rfc:
+            check("customer.rfc", customer.get("rfc"), lambda v: isinstance(v, str) and len(v) in (12, 13))
+    check("currency", order.get("currency"), lambda v: v in CURRENCIES)
+
     items = order.get("items")
-    if not isinstance(items, list) or not items:
-        bad.append("items")
-        return bad
-    computed = 0.0
-    for i, it in enumerate(items):
-        if not isinstance(it, dict) or not it.get("sku"):
-            bad.append(f"items[{i}].sku")
-            continue
-        qty, price = it.get("qty"), it.get("price")
-        if not isinstance(qty, int) or qty <= 0:
-            bad.append(f"items[{i}].qty")
-        if not isinstance(price, (int, float)) or price < 0:
-            bad.append(f"items[{i}].price")
-        if not bad:
-            computed += qty * price
-    total = order.get("total")
-    if not isinstance(total, (int, float)):
-        bad.append("total")
-    elif not bad and abs(total - computed) > 0.01:
-        bad.append("total (no coincide con la suma de items)")
-    return bad
+    if _absent(items):
+        missing.append("items")
+    elif not isinstance(items, list):
+        invalid.append("items")
+    else:
+        computed, items_ok = 0.0, True
+        for i, it in enumerate(items):
+            if not isinstance(it, dict):
+                invalid.append(f"items[{i}]")
+                items_ok = False
+                continue
+            before = len(missing) + len(invalid)
+            check(f"items[{i}].sku", it.get("sku"), lambda v: isinstance(v, str))
+            check(f"items[{i}].qty", it.get("qty"), lambda v: isinstance(v, int) and v > 0)
+            check(f"items[{i}].price", it.get("price"),
+                  lambda v: isinstance(v, (int, float)) and v >= 0)
+            if len(missing) + len(invalid) > before:
+                items_ok = False
+            else:
+                computed += it["qty"] * it["price"]
+        total = order.get("total")
+        if _absent(total):
+            missing.append("total")
+        elif not isinstance(total, (int, float)):
+            invalid.append("total")
+        elif items_ok and abs(total - computed) > 0.01:
+            invalid.append("total")
+    return {"missing": missing, "invalid": invalid}
 
 
 def handler(event, context):
@@ -96,9 +119,14 @@ def handler(event, context):
         code = FIXED[mode]
         return {"statusCode": code, "body": {"error": ERRORS[code]}}
 
-    bad = validate(event.get("order"), require_rfc=(mode == "schema_v2"))
-    if bad:
-        return {"statusCode": 422, "body": {"error": "validation_error", "fields": bad}}
+    result = validate(event.get("order"), require_rfc=(mode == "schema_v2"))
+    if result["missing"] or result["invalid"]:
+        return {"statusCode": 422, "body": {
+            "error": "validation_error",
+            "missing": result["missing"],      # campos ausentes
+            "invalid": result["invalid"],      # campos presentes con valor incorrecto
+            "fields": result["missing"] + result["invalid"],  # compatibilidad
+        }}
 
     return {"statusCode": 201, "body": {"erp_id": f"ERP-{uuid.uuid4().hex[:10].upper()}",
                                         "order_id": event["order"]["order_id"]}}
