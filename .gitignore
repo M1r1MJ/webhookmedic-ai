@@ -1,0 +1,23 @@
+# Secretos y credenciales
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# CDK y Node
+cdk.out/
+node_modules/
+*.js.map
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Sistema y editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
